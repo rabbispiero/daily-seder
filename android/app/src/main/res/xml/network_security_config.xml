@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Some phones check web traffic with a filter that uses its own certificate, which the
+     owner installed (Chrome trusts it). Trust it only for Daily Seder's own website and server. -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false">
+    <trust-anchors>
+      <certificates src="system" />
+    </trust-anchors>
+  </base-config>
+  <domain-config cleartextTrafficPermitted="false">
+    <domain includeSubdomains="false">daily-seder.vercel.app</domain>
+    <domain includeSubdomains="false">gbyviogjnlbxbkhtqcry.supabase.co</domain>
+    <trust-anchors>
+      <certificates src="system" />
+      <certificates src="user" />
+    </trust-anchors>
+  </domain-config>
+</network-security-config>
