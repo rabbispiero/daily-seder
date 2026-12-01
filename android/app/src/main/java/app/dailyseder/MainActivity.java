@@ -28,6 +28,18 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
@@ -51,6 +63,7 @@ import java.util.Collections;
 /** Daily Seder, shown inside the app itself (no Chrome needed after the one-time sign-in). */
 public class MainActivity extends ComponentActivity {
     static final String HOST = "daily-seder.vercel.app";
+    static final String SB_HOST = "gbyviogjnlbxbkhtqcry.supabase.co";
     static final String HOME = "https://" + HOST + "/";
     static final long SIGNIN_WINDOW = 30 * 60_000L;
 
@@ -442,6 +455,8 @@ public class MainActivity extends ComponentActivity {
             return v;
         }
 
+        @JavascriptInterface public String version() { return a.versionName() + " (" + a.versionCode() + ")"; }
+
         @JavascriptInterface public String notifyPermission() { return a.notifyState(); }
 
         @JavascriptInterface public void requestNotify() { a.runOnUiThread(a::askNotify); }
@@ -449,5 +464,57 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface public void schedule(String json) { Reminders.save(app, json); }
 
         @JavascriptInterface public void notify(String title, String body) { Reminders.show(app, title, body, (title + body).hashCode()); }
+
+        /** Reach the seder's server from the phone itself, for when the page's own requests can't get through.
+         *  Only the Daily Seder website and its own server; the answer goes back to the page. */
+        @JavascriptInterface public void http(final String id, final String method, final String url, final String headers, final String body) {
+            new Thread(() -> {
+                JSONObject out = new JSONObject();
+                HttpURLConnection c = null;
+                try {
+                    URL u = new URL(url);
+                    String h = u.getHost();
+                    if (!"https".equals(u.getProtocol()) || !(HOST.equals(h) || SB_HOST.equals(h))) throw new Exception("not allowed");
+                    c = (HttpURLConnection) u.openConnection();
+                    c.setConnectTimeout(10000);
+                    c.setReadTimeout(15000);
+                    c.setUseCaches(false);
+                    c.setRequestMethod(method);
+                    JSONObject hs = new JSONObject(headers == null || headers.isEmpty() ? "{}" : headers);
+                    for (Iterator<String> it = hs.keys(); it.hasNext(); ) {
+                        String k = it.next();
+                        String lk = k.toLowerCase();
+                        if (lk.equals("host") || lk.equals("content-length") || lk.equals("accept-encoding") || lk.equals("connection")) continue;
+                        c.setRequestProperty(k, hs.getString(k));
+                    }
+                    if (body != null && !method.equals("GET") && !method.equals("HEAD")) {
+                        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+                        c.setDoOutput(true);
+                        c.setFixedLengthStreamingMode(b.length);
+                        try (OutputStream os = c.getOutputStream()) { os.write(b); }
+                    }
+                    int st = c.getResponseCode();
+                    JSONObject rh = new JSONObject();
+                    for (Map.Entry<String, List<String>> e : c.getHeaderFields().entrySet()) {
+                        if (e.getKey() == null || e.getValue() == null || e.getValue().isEmpty()) continue;
+                        String lk = e.getKey().toLowerCase();
+                        if (lk.equals("content-encoding") || lk.equals("content-length") || lk.equals("transfer-encoding") || lk.equals("set-cookie")) continue;
+                        rh.put(lk, e.getValue().get(0));
+                    }
+                    InputStream in = st >= 400 ? c.getErrorStream() : c.getInputStream();
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    if (in != null) { byte[] buf = new byte[8192]; int n; while ((n = in.read(buf)) > 0) bo.write(buf, 0, n); in.close(); }
+                    out.put("status", st);
+                    out.put("headers", rh);
+                    out.put("body", new String(bo.toByteArray(), StandardCharsets.UTF_8));
+                } catch (Throwable t) {
+                    try { out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage()); } catch (Exception ignored) {}
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+                final String js = "window.__sederHttpDone&&window.__sederHttpDone(" + JSONObject.quote(id) + "," + JSONObject.quote(out.toString()) + ")";
+                a.runOnUiThread(() -> a.web.evaluateJavascript(js, null));
+            }).start();
+        }
     }
 }
