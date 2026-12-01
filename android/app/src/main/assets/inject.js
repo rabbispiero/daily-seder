@@ -13,8 +13,24 @@
       if(ks.length&&ks.every(ok)){
         var old=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(/^sb-.*-auth-token$/.test(k))old.push(k)}
         old.forEach(function(k){localStorage.removeItem(k)});
+        dropLocalCopies();
         ks.forEach(function(k){localStorage.setItem(k,String(it[k]))});
       }
+    }
+  }catch(e){}
+
+  /* 1b. Signed in here but without the unlock key: anything saved here was never synced,
+     so drop it (the server copy wins) and fetch the key from Chrome, where it's already unlocked. */
+  function dropLocalCopies(){
+    var rm=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k&&k.indexOf("seder-state-v1:")===0)rm.push(k)}
+    rm.forEach(function(k){localStorage.removeItem(k)});
+  }
+  try{
+    for(var j=0;j<localStorage.length;j++){
+      var sk=localStorage.key(j);if(!/^sb-.*-auth-token$/.test(sk))continue;
+      var ss=JSON.parse(localStorage.getItem(sk)||"null"),uid=ss&&ss.user&&ss.user.id;
+      if(uid&&!localStorage.getItem("seder-dek:"+uid)){dropLocalCopies();if(A.needKey)A.needKey()}
+      break;
     }
   }catch(e){}
 

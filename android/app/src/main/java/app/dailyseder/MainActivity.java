@@ -189,7 +189,10 @@ public class MainActivity extends ComponentActivity {
     /** Google won't sign in inside an app's web view, so sign in once in Chrome and come back. */
     private void startSignIn() {
         long last = prefs.getLong("handoffAt", 0);
-        boolean again = System.currentTimeMillis() - last < 5 * 60_000L; // just came back and still signed out: start over
+        openHandover(System.currentTimeMillis() - last < 5 * 60_000L); // just came back and still signed out: start over
+    }
+
+    void openHandover(boolean again) {
         prefs.edit().putLong("signinAt", System.currentTimeMillis()).apply();
         Uri url = Uri.parse(HOME + "app-signin.html" + (again ? "?fresh=1" : ""));
         boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -323,6 +326,15 @@ public class MainActivity extends ComponentActivity {
             String v = p.getString("pending", null);
             if (v != null) p.edit().remove("pending").apply();
             return v == null ? "" : v;
+        }
+
+        /** Signed in but missing the unlock key: get it from Chrome (at most once every 2 minutes). */
+        @JavascriptInterface public void needKey() {
+            SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            if (now - p.getLong("keyAskAt", 0) < 2 * 60_000L) return;
+            p.edit().putLong("keyAskAt", now).apply();
+            a.runOnUiThread(() -> a.openHandover(false));
         }
 
         @JavascriptInterface public String notifyPermission() { return a.notifyState(); }
