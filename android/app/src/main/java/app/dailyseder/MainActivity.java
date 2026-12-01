@@ -12,7 +12,12 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -57,6 +62,11 @@ public class MainActivity extends ComponentActivity {
     private GeolocationPermissions.Callback geoCallback;
     private String geoOrigin;
     private ValueCallback<Uri[]> fileCallback;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private int tries;          // fresh loads tried since the page last showed
+    private String lastError;   // last page error, shown if Seder won't open
+    private long loadedAt;
 
     private final ActivityResultLauncher<String> notifyPerm =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
@@ -291,11 +301,83 @@ public class MainActivity extends ComponentActivity {
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             // Older phones without the early-script feature: add it as soon as the page starts.
-            if (!docStartScript && url != null && url.startsWith("https://" + HOST)) view.evaluateJavascript(injectJs, null);
+            if (url != null && url.startsWith("https://" + HOST)) view.evaluateJavascript(injectJs, null);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            if (url == null || !url.startsWith("https://" + HOST)) return;
+            long at = loadedAt = System.currentTimeMillis();
+            ui.postDelayed(() -> checkShown(at), 8000);
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
+            if (!req.isForMainFrame()) return;
+            lastError = "Couldn't reach Daily Seder (" + err.getDescription() + ")";
+            // No connection: open the copy the phone saved last time; otherwise show a retry page.
+            WebSettings s = view.getSettings();
+            if (s.getCacheMode() != WebSettings.LOAD_CACHE_ELSE_NETWORK) {
+                s.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+                ui.post(() -> view.loadUrl(HOME));
+            } else {
+                s.setCacheMode(WebSettings.LOAD_DEFAULT);
+                ui.post(() -> showRetry());
+            }
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            // The page's engine stopped: start the screen over rather than close the app.
+            recreate();
+            return true;
         }
     }
 
+    /** If Seder is still a blank page a few seconds after loading, load it fresh; if that fails too, say so. */
+    private void checkShown(long at) {
+        if (at != loadedAt || isFinishing()) return;
+        String url = web.getUrl();
+        if (url == null || !url.startsWith("https://" + HOST)) return;
+        web.evaluateJavascript("(function(){var b=document.body;return b&&(b.innerText||'').trim().length>2?'ok':'blank'})()", r -> {
+            if (at != loadedAt) return;
+            if (r != null && r.contains("ok")) {
+                tries = 0;
+                if (web.getSettings().getCacheMode() != WebSettings.LOAD_DEFAULT) web.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+                return;
+            }
+            if (tries++ < 1) {
+                web.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
+                web.loadUrl(HOME);
+            } else {
+                web.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+                showRetry();
+            }
+        });
+    }
+
+    private void showRetry() {
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        String bg = night ? "#111318" : "#F9F9FF", fg = night ? "#E2E2E9" : "#1A1B20";
+        String why = lastError == null ? "" : lastError.replace("&", "&amp;").replace("<", "&lt;");
+        String html = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                + "<body style='margin:0;font-family:sans-serif;background:" + bg + ";color:" + fg
+                + ";display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;text-align:center;padding:24px;box-sizing:border-box'>"
+                + "<p style='font-size:20px;margin:0 0 20px'>Daily Seder didn't open.</p>"
+                + "<a href='" + HOME + "' style='font-size:18px;padding:12px 28px;border-radius:24px;background:#3F5F90;color:#fff;text-decoration:none'>Try again</a>"
+                + "<p style='font-size:12px;opacity:.6;margin-top:28px'>" + why + "</p></body>";
+        tries = 0;
+        web.loadDataWithBaseURL("about:blank", html, "text/html", "utf-8", null);
+    }
+
     private class Chrome extends WebChromeClient {
+        @Override
+        public boolean onConsoleMessage(ConsoleMessage m) {
+            if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR)
+                lastError = m.message() + " (" + String.valueOf(m.sourceId()).replaceAll(".*/", "") + ":" + m.lineNumber() + ")";
+            return false;
+        }
+
         @Override
         public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
             if (!origin.startsWith("https://" + HOST)) { callback.invoke(origin, false, false); return; }

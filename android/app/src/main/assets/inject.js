@@ -5,6 +5,10 @@
   if(!A||window.__sederApp)return;
   window.__sederApp=1;
 
+  /* 0. The app always opens the live page: skip the website's "open from this device's copy"
+     shortcut, which is meant for Chrome. */
+  try{sessionStorage.setItem("seder-fast-reload",String(Date.now()))}catch(e){}
+
   /* 1. A sign-in handed over from Chrome: save it before the page reads it. */
   try{
     var p=A.takePending();
@@ -59,13 +63,28 @@
     permissionState:function(){var p=perm();return Promise.resolve(p==="granted"?"granted":p==="denied"?"denied":"prompt")}
   };
   try{if(window.ServiceWorkerRegistration)Object.defineProperty(ServiceWorkerRegistration.prototype,"pushManager",{configurable:true,get:function(){return pm}})}catch(e){}
+  /* No service worker in the app: reminders come from the phone, and the page always loads fresh.
+     The page still gets a stand-in, so its reminder code works as before. */
+  var reg={scope:location.origin+"/",active:null,installing:null,waiting:null,pushManager:pm,
+    showNotification:function(t,o){N(t,o);return Promise.resolve()},
+    getNotifications:function(){return Promise.resolve([])},
+    update:function(){return Promise.resolve()},unregister:function(){return Promise.resolve(true)},
+    addEventListener:function(){},removeEventListener:function(){}};
   try{
     if(window.ServiceWorkerContainer){
-      var d=Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype,"ready");
-      if(d&&d.get){var g=d.get;Object.defineProperty(ServiceWorkerContainer.prototype,"ready",{configurable:true,get:function(){
-        var real=g.call(this);
-        return Promise.race([real,new Promise(function(r){setTimeout(function(){r({pushManager:pm})},4000)})]);
-      }})}
+      var P=ServiceWorkerContainer.prototype,realList=P.getRegistrations,had=!!(navigator.serviceWorker&&navigator.serviceWorker.controller);
+      Object.defineProperty(P,"ready",{configurable:true,get:function(){return Promise.resolve(reg)}});
+      P.register=function(){return Promise.resolve(reg)};
+      P.getRegistration=function(){return Promise.resolve(reg)};
+      P.getRegistrations=function(){return Promise.resolve([reg])};
+      /* Remove the one the website set up earlier, and its saved copies, then load fresh once. */
+      if(realList)realList.call(navigator.serviceWorker).then(function(rs){
+        return Promise.all(rs.map(function(r){return r.unregister()}));
+      }).then(function(){
+        try{if(window.caches)["seder-v2","seder-cdn-v1"].forEach(function(n){caches.delete(n)})}catch(e){}
+        var once=false;try{once=!!sessionStorage.getItem("seder-sw-off")}catch(e){}
+        if(had&&!once){try{sessionStorage.setItem("seder-sw-off","1")}catch(e){}location.reload()}
+      }).catch(function(){});
     }
   }catch(e){}
 
