@@ -1,0 +1,336 @@
+package app.dailyseder;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.browser.customtabs.CustomTabColorSchemeParams;
+import androidx.browser.customtabs.CustomTabsIntent;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+
+/** Daily Seder, shown inside the app itself (no Chrome needed after the one-time sign-in). */
+public class MainActivity extends ComponentActivity {
+    static final String HOST = "daily-seder.vercel.app";
+    static final String HOME = "https://" + HOST + "/";
+    static final long SIGNIN_WINDOW = 30 * 60_000L;
+
+    private WebView web;
+    private SharedPreferences prefs;
+    private String injectJs = "";
+    private boolean docStartScript;
+
+    private GeolocationPermissions.Callback geoCallback;
+    private String geoOrigin;
+    private ValueCallback<Uri[]> fileCallback;
+
+    private final ActivityResultLauncher<String> notifyPerm =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
+                if (!granted) prefs.edit().putBoolean("notifyDenied", true).apply();
+                answerNotify();
+            });
+
+    private final ActivityResultLauncher<String[]> locationPerm =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), r -> {
+                boolean ok = hasLocation();
+                if (geoCallback != null) geoCallback.invoke(geoOrigin, ok, false);
+                geoCallback = null;
+            });
+
+    private final ActivityResultLauncher<Intent> filePick =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), r -> {
+                if (fileCallback != null)
+                    fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(r.getResultCode(), r.getData()));
+                fileCallback = null;
+            });
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        prefs = getSharedPreferences("seder", MODE_PRIVATE);
+        Reminders.channel(this);
+
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        int bg = ContextCompat.getColor(this, night ? R.color.bg_dark : R.color.bg);
+
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(bg);
+        getWindow().setNavigationBarColor(bg);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(bg);
+        web = new WebView(this);
+        web.setBackgroundColor(bg);
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), root);
+        bars.setAppearanceLightStatusBars(!night);
+        bars.setAppearanceLightNavigationBars(!night);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            Insets i = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
+            v.setPadding(i.left, i.top, i.right, i.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setGeolocationEnabled(true);
+        s.setSupportMultipleWindows(false);
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setMediaPlaybackRequiresUserGesture(true);
+        s.setTextZoom(Math.round(getResources().getConfiguration().fontScale * 100));
+        CookieManager.getInstance().setAcceptCookie(true);
+
+        injectJs = readAsset("inject.js");
+        web.addJavascriptInterface(new Bridge(this), "SederApp");
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, injectJs, Collections.singleton("https://" + HOST));
+            docStartScript = true;
+        }
+        web.setWebViewClient(new Client());
+        web.setWebChromeClient(new Chrome());
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed() {
+                if (web.canGoBack()) web.goBack();
+                else { setEnabled(false); getOnBackPressedDispatcher().onBackPressed(); setEnabled(true); }
+            }
+        });
+
+        if (!handleSignIn(getIntent())) {
+            if (saved != null && web.restoreState(saved) != null) return;
+            web.loadUrl(HOME);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleSignIn(intent);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        web.saveState(out);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onPause() {
+        web.onPause();
+        CookieManager.getInstance().flush();
+        super.onPause();
+    }
+
+    /** The one-time sign-in in Chrome comes back as dailyseder://signin?d=... */
+    private boolean handleSignIn(Intent intent) {
+        Uri d = intent == null ? null : intent.getData();
+        if (d == null || !"dailyseder".equals(d.getScheme()) || !"signin".equals(d.getHost())) return false;
+        long started = prefs.getLong("signinAt", 0);
+        String payload = d.getQueryParameter("d");
+        intent.setData(null);
+        // Only accept a sign-in the app itself asked for, a short while ago.
+        if (payload == null || System.currentTimeMillis() - started > SIGNIN_WINDOW) {
+            if (web.getUrl() == null) web.loadUrl(HOME);
+            return true;
+        }
+        prefs.edit().putString("pending", payload).putLong("signinAt", 0)
+                .putLong("handoffAt", System.currentTimeMillis()).apply();
+        web.loadUrl(HOME);
+        return true;
+    }
+
+    /** Google won't sign in inside an app's web view, so sign in once in Chrome and come back. */
+    private void startSignIn() {
+        long last = prefs.getLong("handoffAt", 0);
+        boolean again = System.currentTimeMillis() - last < 5 * 60_000L; // just came back and still signed out: start over
+        prefs.edit().putLong("signinAt", System.currentTimeMillis()).apply();
+        Uri url = Uri.parse(HOME + "app-signin.html" + (again ? "?fresh=1" : ""));
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        int bg = ContextCompat.getColor(this, night ? R.color.bg_dark : R.color.bg);
+        CustomTabsIntent tab = new CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(new CustomTabColorSchemeParams.Builder().setToolbarColor(bg).build())
+                .setShowTitle(true)
+                .build();
+        if (installed("com.android.chrome")) tab.intent.setPackage("com.android.chrome");
+        try {
+            tab.launchUrl(this, url);
+        } catch (ActivityNotFoundException e) {
+            openOutside(url);
+        }
+    }
+
+    private boolean installed(String pkg) {
+        try { getPackageManager().getPackageInfo(pkg, 0); return true; }
+        catch (PackageManager.NameNotFoundException e) { return false; }
+    }
+
+    private void openOutside(Uri u) {
+        try {
+            Intent i;
+            if ("intent".equals(u.getScheme())) {
+                i = Intent.parseUri(u.toString(), Intent.URI_INTENT_SCHEME);
+                i.addCategory(Intent.CATEGORY_BROWSABLE);
+                i.setComponent(null);
+                i.setSelector(null);
+            } else {
+                i = new Intent(Intent.ACTION_VIEW, u);
+            }
+            startActivity(i);
+        } catch (Exception ignored) { }
+    }
+
+    private boolean hasLocation() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    String notifyState() {
+        if (Reminders.allowed(this)) return "granted";
+        return prefs.getBoolean("notifyDenied", false) ? "denied" : "default";
+    }
+
+    void askNotify() {
+        if (Build.VERSION.SDK_INT >= 33 && !Reminders.allowed(this)
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notifyPerm.launch(Manifest.permission.POST_NOTIFICATIONS);
+        } else if (!Reminders.allowed(this)) {
+            // Notifications are switched off for the app: open its settings.
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
+            } catch (Exception ignored) { }
+            answerNotify();
+        } else {
+            answerNotify();
+        }
+    }
+
+    private void answerNotify() {
+        if (Reminders.allowed(this)) prefs.edit().remove("notifyDenied").apply();
+        web.evaluateJavascript("window.__sederPerm&&window.__sederPerm('" + notifyState() + "')", null);
+    }
+
+    private String readAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+            return out.toString(StandardCharsets.UTF_8.name());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private class Client extends WebViewClient {
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+            Uri u = req.getUrl();
+            String host = u.getHost() == null ? "" : u.getHost();
+            if ("https".equals(u.getScheme()) && HOST.equals(host)) return false;
+            if (!req.isForMainFrame()) return false;
+            String path = u.getPath() == null ? "" : u.getPath();
+            if ((host.endsWith(".supabase.co") && path.contains("/auth/v1/authorize")) || host.equals("accounts.google.com")) {
+                startSignIn();
+                return true;
+            }
+            openOutside(u);
+            return true;
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            // Older phones without the early-script feature: add it as soon as the page starts.
+            if (!docStartScript && url != null && url.startsWith("https://" + HOST)) view.evaluateJavascript(injectJs, null);
+        }
+    }
+
+    private class Chrome extends WebChromeClient {
+        @Override
+        public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+            if (!origin.startsWith("https://" + HOST)) { callback.invoke(origin, false, false); return; }
+            if (hasLocation()) { callback.invoke(origin, true, false); return; }
+            geoCallback = callback;
+            geoOrigin = origin;
+            locationPerm.launch(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+        }
+
+        @Override
+        public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
+            if (fileCallback != null) fileCallback.onReceiveValue(null);
+            fileCallback = cb;
+            try { filePick.launch(params.createIntent()); }
+            catch (Exception e) { fileCallback = null; return false; }
+            return true;
+        }
+    }
+
+    /** What the Daily Seder page can ask of the phone. */
+    static class Bridge {
+        private final MainActivity a;
+        private final Context app;
+        Bridge(MainActivity a) { this.a = a; this.app = a.getApplicationContext(); }
+
+        @JavascriptInterface public String takePending() {
+            SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
+            String v = p.getString("pending", null);
+            if (v != null) p.edit().remove("pending").apply();
+            return v == null ? "" : v;
+        }
+
+        @JavascriptInterface public String notifyPermission() { return a.notifyState(); }
+
+        @JavascriptInterface public void requestNotify() { a.runOnUiThread(a::askNotify); }
+
+        @JavascriptInterface public void schedule(String json) { Reminders.save(app, json); }
+
+        @JavascriptInterface public void notify(String title, String body) { Reminders.show(app, title, body, (title + body).hashCode()); }
+    }
+}

@@ -1,0 +1,73 @@
+/* Runs first on every Daily Seder page inside the Android app. */
+(function(){
+  "use strict";
+  var A=window.SederApp;
+  if(!A||window.__sederApp)return;
+  window.__sederApp=1;
+
+  /* 1. A sign-in handed over from Chrome: save it before the page reads it. */
+  try{
+    var p=A.takePending();
+    if(p){
+      var it=(JSON.parse(p)||{}).items||{},ks=Object.keys(it),ok=function(k){return /^sb-[a-z0-9]+-auth-token$/.test(k)||/^seder-dek:[0-9a-f-]+$/.test(k)};
+      if(ks.length&&ks.every(ok)){
+        var old=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(/^sb-.*-auth-token$/.test(k))old.push(k)}
+        old.forEach(function(k){localStorage.removeItem(k)});
+        ks.forEach(function(k){localStorage.setItem(k,String(it[k]))});
+      }
+    }
+  }catch(e){}
+
+  /* 2. Notifications come from the phone itself, not from the web. */
+  function perm(){try{return A.notifyPermission()}catch(e){return "default"}}
+  var waiting=[];
+  window.__sederPerm=function(r){var w=waiting;waiting=[];w.forEach(function(f){try{f(r)}catch(e){}})};
+  function N(title,opts){try{A.notify(String(title||""),String((opts&&opts.body)||""))}catch(e){}}
+  N.prototype.close=function(){};
+  N.prototype.addEventListener=function(){};
+  Object.defineProperty(N,"permission",{get:perm});
+  N.requestPermission=function(cb){
+    return new Promise(function(res){
+      waiting.push(function(r){res(r);if(typeof cb==="function")cb(r)});
+      try{A.requestNotify()}catch(e){window.__sederPerm(perm())}
+    });
+  };
+  try{Object.defineProperty(window,"Notification",{value:N,configurable:true,writable:true})}catch(e){window.Notification=N}
+  if(!("PushManager" in window))window.PushManager=function(){};
+  var sub={endpoint:"https://app.dailyseder.invalid/notify",expirationTime:null,options:{},
+    getKey:function(){return null},toJSON:function(){return {endpoint:this.endpoint,keys:{}}},
+    unsubscribe:function(){return Promise.resolve(true)}};
+  var pm={
+    getSubscription:function(){return Promise.resolve(perm()==="granted"?sub:null)},
+    subscribe:function(){return perm()==="granted"?Promise.resolve(sub):Promise.reject(new Error("denied"))},
+    permissionState:function(){var p=perm();return Promise.resolve(p==="granted"?"granted":p==="denied"?"denied":"prompt")}
+  };
+  try{if(window.ServiceWorkerRegistration)Object.defineProperty(ServiceWorkerRegistration.prototype,"pushManager",{configurable:true,get:function(){return pm}})}catch(e){}
+  try{
+    if(window.ServiceWorkerContainer){
+      var d=Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype,"ready");
+      if(d&&d.get){var g=d.get;Object.defineProperty(ServiceWorkerContainer.prototype,"ready",{configurable:true,get:function(){
+        var real=g.call(this);
+        return Promise.race([real,new Promise(function(r){setTimeout(function(){r({pushManager:pm})},4000)})]);
+      }})}
+    }
+  }catch(e){}
+
+  /* The app doesn't use web push, so don't save a push address on the server. */
+  var F=window.fetch;
+  if(F)window.fetch=function(input){
+    try{var u=typeof input==="string"?input:(input&&input.url)||"";
+      if(u.indexOf("/rest/v1/seder_push_subs")>-1)return Promise.resolve(new Response("",{status:201}));
+    }catch(e){}
+    return F.apply(this,arguments);
+  };
+
+  /* When the page plans the reminders, hand the list to the phone. */
+  try{
+    var put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(v,k){
+      try{if(k==="sched"&&this.name==="kv"&&this.transaction&&this.transaction.db&&this.transaction.db.name==="seder-sw")A.schedule(JSON.stringify(Array.isArray(v)?v:[]))}catch(e){}
+      return put.apply(this,arguments);
+    };
+  }catch(e){}
+})();
