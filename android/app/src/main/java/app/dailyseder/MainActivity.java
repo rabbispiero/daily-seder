@@ -129,6 +129,15 @@ public class MainActivity extends ComponentActivity {
         s.setMediaPlaybackRequiresUserGesture(true);
         s.setTextZoom(Math.round(getResources().getConfiguration().fontScale * 100));
         CookieManager.getInstance().setAcceptCookie(true);
+        // Mark the app's own requests, so a sync problem can be told apart from Chrome.
+        s.setUserAgentString(s.getUserAgentString() + " DailySederApp/" + versionName());
+        // A new version starts clean: no saved web pages or answers from before, and the
+        // server copy of the seder wins over this phone's copy (see SederApp.freshStart).
+        int ver = versionCode();
+        if (prefs.getInt("cleanVer", 0) != ver) {
+            web.clearCache(true);
+            prefs.edit().putInt("cleanVer", ver).putBoolean("freshStart", true).apply();
+        }
 
         injectJs = readAsset("inject.js");
         web.addJavascriptInterface(new Bridge(this), "SederApp");
@@ -314,16 +323,11 @@ public class MainActivity extends ComponentActivity {
         @Override
         public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
             if (!req.isForMainFrame()) return;
-            lastError = "Couldn't reach Daily Seder (" + err.getDescription() + ")";
-            // No connection: open the copy the phone saved last time; otherwise show a retry page.
-            WebSettings s = view.getSettings();
-            if (s.getCacheMode() != WebSettings.LOAD_CACHE_ELSE_NETWORK) {
-                s.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
-                ui.post(() -> view.loadUrl(HOME));
-            } else {
-                s.setCacheMode(WebSettings.LOAD_DEFAULT);
-                ui.post(() -> showRetry());
-            }
+            String what = String.valueOf(err.getDescription());
+            if (what.contains("ERR_ABORTED")) return; // a newer load took its place
+            lastError = "Couldn't reach Daily Seder (" + what + ")";
+            // Never fall back to saved copies: they can be out of date and hide newer ticks.
+            ui.post(() -> showRetry());
         }
 
         @Override
@@ -354,6 +358,17 @@ public class MainActivity extends ComponentActivity {
                 showRetry();
             }
         });
+    }
+
+    private String versionName() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { return "?"; }
+    }
+
+    @SuppressWarnings("deprecation")
+    private int versionCode() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode; }
+        catch (Exception e) { return 0; }
     }
 
     private void showRetry() {
@@ -417,6 +432,14 @@ public class MainActivity extends ComponentActivity {
             if (now - p.getLong("keyAskAt", 0) < 2 * 60_000L) return;
             p.edit().putLong("keyAskAt", now).apply();
             a.runOnUiThread(() -> a.openHandover(false));
+        }
+
+        /** True once after the app is updated: the page then drops this phone's copy and uses the server's. */
+        @JavascriptInterface public boolean freshStart() {
+            SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
+            boolean v = p.getBoolean("freshStart", false);
+            if (v) p.edit().putBoolean("freshStart", false).apply();
+            return v;
         }
 
         @JavascriptInterface public String notifyPermission() { return a.notifyState(); }

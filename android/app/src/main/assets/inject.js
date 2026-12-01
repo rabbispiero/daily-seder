@@ -38,6 +38,9 @@
     }
   }catch(e){}
 
+  /* 1c. Just updated: use the server copy, not whatever this phone kept from before. */
+  try{if(A.freshStart&&A.freshStart())dropLocalCopies()}catch(e){}
+
   /* 2. Notifications come from the phone itself, not from the web. */
   function perm(){try{return A.notifyPermission()}catch(e){return "default"}}
   var waiting=[];
@@ -93,8 +96,10 @@
   if(F)window.fetch=function(input){
     try{var u=typeof input==="string"?input:(input&&input.url)||"";
       if(u.indexOf("/rest/v1/seder_push_subs")>-1)return Promise.resolve(new Response("",{status:201}));
+      /* Always ask the server itself, never a saved answer. */
+      if(u.indexOf(".supabase.co/")>-1&&typeof input==="string")return F.call(window,input,Object.assign({},arguments[1]||{},{cache:"no-store"}));
     }catch(e){}
-    return F.apply(this,arguments);
+    return F.apply(window,arguments);
   };
 
   /* When the page plans the reminders, hand the list to the phone. */
