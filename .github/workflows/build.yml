@@ -2,7 +2,8 @@ name: Build Daily Seder
 
 on:
   push:
-    branches: [main]
+    # main is the version on the install link; claude/* branches are test copies
+    branches: [main, "claude/**"]
   workflow_dispatch:
   schedule:
     # once a week, so GitHub keeps the saved signing key (it drops unused ones after 7 days)
@@ -77,9 +78,18 @@ jobs:
           path: android/DailySeder.apk
 
       - name: Put it on the Latest release
-        if: github.event_name != 'schedule'
+        if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Daily Seder (latest build)" --notes "Install DailySeder.apk on your phone."
           gh release upload latest DailySeder.apk fingerprint.txt --clobber
+
+      # A test copy goes on its own "test" page and never touches the install link.
+      - name: Put a test copy on the Test release
+        if: github.event_name != 'schedule' && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view test >/dev/null 2>&1 || gh release create test --prerelease --target "$GITHUB_SHA" --title "Daily Seder (test copy)" --notes "Test copy. Not the regular version."
+          gh release upload test DailySeder.apk --clobber

@@ -27,7 +27,18 @@ final class Reminders {
 
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("seder", Context.MODE_PRIVATE); }
 
-    static boolean allowed(Context c) { return NotificationManagerCompat.from(c).areNotificationsEnabled(); }
+    /** True only when a reminder would really show: notifications on for the app, and the Reminders channel not switched off. */
+    static boolean allowed(Context c) {
+        if (!NotificationManagerCompat.from(c).areNotificationsEnabled()) return false;
+        return !channelOff(c);
+    }
+
+    /** The app's notifications are on, but the Reminders kind was switched off in the phone's settings. */
+    static boolean channelOff(Context c) {
+        if (Build.VERSION.SDK_INT < 26) return false;
+        NotificationChannel ch = c.getSystemService(NotificationManager.class).getNotificationChannel(CHANNEL);
+        return ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE;
+    }
 
     static void channel(Context c) {
         if (Build.VERSION.SDK_INT < 26) return;
