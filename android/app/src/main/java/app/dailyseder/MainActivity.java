@@ -83,7 +83,12 @@ public class MainActivity extends ComponentActivity {
 
     private final ActivityResultLauncher<String> notifyPerm =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
-                if (!granted) prefs.edit().putBoolean("notifyDenied", true).apply();
+                if (!granted) {
+                    prefs.edit().putBoolean("notifyDenied", true).apply();
+                    // Android stops asking after two no's: open the app's notification settings instead.
+                    if (Build.VERSION.SDK_INT >= 33 && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))
+                        openNotifySettings();
+                }
                 answerNotify();
             });
 
@@ -191,6 +196,8 @@ public class MainActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         web.onResume();
+        // Set the next reminder again each time the app is opened, in case the phone dropped it.
+        Reminders.arm(this);
     }
 
     @Override
@@ -276,15 +283,24 @@ public class MainActivity extends ComponentActivity {
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifyPerm.launch(Manifest.permission.POST_NOTIFICATIONS);
         } else if (!Reminders.allowed(this)) {
-            // Notifications are switched off for the app: open its settings.
-            try {
-                startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
-            } catch (Exception ignored) { }
+            // Notifications, or just the Reminders kind, are switched off: open the right settings page.
+            openNotifySettings();
             answerNotify();
         } else {
             answerNotify();
         }
+    }
+
+    private void openNotifySettings() {
+        Intent i;
+        if (Build.VERSION.SDK_INT >= 26 && androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled() && Reminders.channelOff(this)) {
+            i = new Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, Reminders.CHANNEL);
+        } else {
+            i = new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+        }
+        i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+        try { startActivity(i); } catch (Exception ignored) { }
     }
 
     private void answerNotify() {
