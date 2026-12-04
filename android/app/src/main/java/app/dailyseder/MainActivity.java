@@ -291,6 +291,26 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    private boolean askingNotify;
+
+    /** Reminders are set but the phone won't show them: say so and offer to turn them on.
+     *  Asks on the first open, then at most once a week after "Not now". */
+    void maybeAskNotify(String json) {
+        if (askingNotify || isFinishing() || Reminders.allowed(this)) return;
+        try { if (new org.json.JSONArray(json).length() == 0) return; } catch (Exception e) { return; }
+        long now = System.currentTimeMillis();
+        if (now - prefs.getLong("notifyAskAt", 0) < 7L * 24 * 60 * 60_000L) return;
+        prefs.edit().putLong("notifyAskAt", now).apply();
+        askingNotify = true;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Turn on reminder notifications?")
+                .setMessage("Your reminders are set, but Daily Seder isn't allowed to show notifications on this phone, so they won't appear.")
+                .setPositiveButton("Turn on", (d, w) -> askNotify())
+                .setNegativeButton("Not now", null)
+                .setOnDismissListener(d -> askingNotify = false)
+                .show();
+    }
+
     private void openNotifySettings() {
         Intent i;
         if (Build.VERSION.SDK_INT >= 26 && androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled() && Reminders.channelOff(this)) {
@@ -477,7 +497,10 @@ public class MainActivity extends ComponentActivity {
 
         @JavascriptInterface public void requestNotify() { a.runOnUiThread(a::askNotify); }
 
-        @JavascriptInterface public void schedule(String json) { Reminders.save(app, json); }
+        @JavascriptInterface public void schedule(String json) {
+            Reminders.save(app, json);
+            a.runOnUiThread(() -> a.maybeAskNotify(json));
+        }
 
         @JavascriptInterface public void notify(String title, String body) { Reminders.show(app, title, body, (title + body).hashCode()); }
 
