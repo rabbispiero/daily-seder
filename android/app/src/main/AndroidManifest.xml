@@ -41,6 +41,10 @@
       </intent-filter>
     </activity>
 
+    <!-- Done on a reminder: only the app's own notifications can send this -->
+    <receiver android:name=".DoneReceiver" android:exported="false" />
+    <service android:name=".TickService" android:exported="false" />
+
     <receiver android:name=".ReminderReceiver" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED" />

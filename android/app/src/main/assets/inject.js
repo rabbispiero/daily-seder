@@ -221,12 +221,76 @@
     return F.apply(window,arguments);
   };
 
-  /* When the page plans the reminders, hand the list to the phone. */
+  /* When the page plans the reminders, hand the list to the phone. A reminder for one item
+     carries that item's id, so the phone can show a Done button on it. */
+  function withItems(v){
+    var its=[];try{its=(window.__seder&&window.__seder.state&&window.__seder.state.items)||[]}catch(e){}
+    return v.map(function(x){
+      if(!x||typeof x!=="object")return x;
+      var m=its.filter(function(i){return i&&i.name===x.title});
+      if(m.length!==1||x.title==="Still open today")return x;
+      var y={};for(var k in x)y[k]=x[k];y.item=m[0].id;return y;
+    });
+  }
   try{
     var put=IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put=function(v,k){
-      try{if(k==="sched"&&this.name==="kv"&&this.transaction&&this.transaction.db&&this.transaction.db.name==="seder-sw")A.schedule(JSON.stringify(Array.isArray(v)?v:[]))}catch(e){}
+      try{if(k==="sched"&&this.name==="kv"&&this.transaction&&this.transaction.db&&this.transaction.db.name==="seder-sw")A.schedule(JSON.stringify(withItems(Array.isArray(v)?v:[])))}catch(e){}
       return put.apply(this,arguments);
     };
   }catch(e){}
+
+  /* Done on a reminder: tick the item off the same way the check button does, once your seder
+     has loaded. In the open app it's ticked right away; the hidden copy (app closed) only counts
+     it once it's saved to the server, and otherwise leaves it for the next time the app opens. */
+  var HL=false;try{HL=!!(A.headless&&A.headless())}catch(e){}
+  var applying=false;
+  function syncText(){var e=document.getElementById("sync");return e?(e.textContent||""):""}
+  function loaded(){
+    var S=window.__seder,st=S&&S.state;
+    if(!st||!Array.isArray(st.items)||!st.items.length)return false;
+    var t=syncText();
+    return HL?t==="Synced":(t!==""&&t!=="Loading\u2026"&&t!=="Saved on this device");
+  }
+  function finished(){if(HL){try{A.doneFinished()}catch(e){}}}
+  window.__sederApplyDone=function(){
+    if(applying)return;
+    var q=[];try{q=JSON.parse(A.takeDone()||"[]")}catch(e){}
+    if(!q.length){finished();return}
+    applying=true;
+    var tries=0;
+    (function wait(){
+      if(!loaded()){if(++tries<90){setTimeout(wait,500)}else{applying=false;finished()}return}
+      var S=window.__seder,st=S.state,keys=[],changed=false;
+      q.forEach(function(x){
+        var it=null;for(var i=0;i<st.items.length;i++)if(st.items[i].id===x.id){it=st.items[i];break}
+        keys.push(x.id+"|"+x.day);
+        if(!it)return;
+        var l={},old=(st.log||{})[x.day]||{};for(var k in old)l[k]=old[k];
+        var e=l[it.id],e0=e&&e!==true?e:{};
+        var full=it.type==="goal"?(e0.min||0)>=(it.goal||1):!!e;
+        if(full)return;
+        var at=e0.at||x.at||null;
+        delete l[it.id+":ch"];
+        if(it.type==="goal"){var g={};for(var k2 in e0)g[k2]=e0[k2];g.min=it.goal;g.at=at;l[it.id]=g}
+        else l[it.id]={at:at};
+        var log={};for(var d in (st.log||{}))log[d]=st.log[d];log[x.day]=l;st.log=log;
+        changed=true;
+      });
+      function report(){try{A.doneSaved(JSON.stringify(keys))}catch(e){}applying=false;finished()}
+      if(!changed){report();return}
+      var el=HL&&document.getElementById("sync");if(el)el.textContent="Saving\u2026";
+      try{S.persist();S.render()}catch(e){}
+      if(!HL){report();return}
+      var n=0;
+      (function saved(){
+        var t=syncText();
+        if(t==="Synced"){report();return}
+        if(t.indexOf("Couldn")===0||++n>40){applying=false;finished();return}
+        setTimeout(saved,500);
+      })();
+    })();
+  };
+  function autoApply(){try{if(A.takeDone&&A.takeDone()!=="[]")window.__sederApplyDone();else finished()}catch(e){finished()}}
+  if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",autoApply);else setTimeout(autoApply,0);
 })();
