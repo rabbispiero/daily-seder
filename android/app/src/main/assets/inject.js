@@ -54,6 +54,14 @@
   var signedIn=false;
   try{for(var q=0;q<localStorage.length;q++){if(/^sb-.*-auth-token$/.test(localStorage.key(q)||"")){signedIn=true;break}}}catch(e){}
   var cover=null,coverDone=false;
+  /* Lift the cover as soon as the page has put your seder on screen (it says "Synced"), not after a fixed pause. */
+  function hideWhenShown(){
+    var t0=Date.now();
+    (function look(){
+      var s=document.getElementById("sync"),t=s?s.textContent:"";
+      if(/Synced|Offline/.test(t)||Date.now()-t0>600)hideCover();else setTimeout(look,20);
+    })();
+  }
   function hideCover(){coverDone=true;if(cover){var c=cover;cover=null;c.style.opacity="0";setTimeout(function(){try{c.remove()}catch(e){}},200)}}
   function diagText(){
     var d=(window.__sederDiag||[]).slice(),x=[];
@@ -165,6 +173,7 @@
     });
   }
   function withTimeout(p,ms){return new Promise(function(res,rej){var t=setTimeout(function(){rej(new Error("timed out"))},ms);p.then(function(v){clearTimeout(t);res(v)},function(e){clearTimeout(t);rej(e)})})}
+  var lastRow=null;
   var mode=0; /* 0: page via website, 1: phone via website, 2: phone direct */
   try{mode=+(localStorage.getItem("seder-net-mode")||0)||0}catch(e){}
   function saveMode(m){if(m!==mode){mode=m;try{localStorage.setItem("seder-net-mode",String(m))}catch(e){}}}
@@ -207,11 +216,27 @@
           note("held back "+short+" (not loaded yet)");
           return Promise.resolve(new Response('{"message":"not loaded yet"}',{status:503,headers:{"content-type":"application/json"}}));
         }
-        var p=sbFetch(rest,init,calls<=3?short:"");
+        var sel="",who="";
+        if(isState){try{var qs=new URL(u).searchParams;sel=qs.get("select")||"";who=qs.get("user_id")||""}catch(e){}}
+        if(isState&&method!=="GET"&&method!=="HEAD")lastRow=null;
+        /* On open, the privacy lock reads your seder row and the page then reads the same row again
+           right after. Answer the second read from the first, so the screen waits for one read, not two. */
+        var p=null;
+        if(isState&&method==="GET"&&sel==="data"&&lastRow&&lastRow.who===who&&Date.now()-lastRow.at<15000){
+          var lr=lastRow;lastRow=null;
+          p=lr.body.then(function(b){if(b==null)return sbFetch(rest,init,calls<=3?short:"");
+            return new Response(b.text,{status:200,headers:b.headers})});
+        }
+        if(!p)p=sbFetch(rest,init,calls<=3?short:"");
+        if(isState&&method==="GET"&&sel==="data,keys"){
+          lastRow={who:who,at:Date.now(),body:p.then(function(r){
+            if(!r||!r.ok)return null;var h={};try{r.headers.forEach(function(v,k){if(!/^(content-encoding|content-length|transfer-encoding)$/.test(k))h[k]=v})}catch(e){}
+            return r.clone().text().then(function(t){return {text:t,headers:h}});
+          },function(){return null})};
+        }
         if(isState&&method==="GET"){
-          var sel="";try{sel=new URL(u).searchParams.get("select")||""}catch(e){}
           p.then(function(r){
-            if(r&&r.ok){try{localStorage.setItem(SYNC,"1")}catch(e){} if(sel==="data")setTimeout(hideCover,600)}
+            if(r&&r.ok){try{localStorage.setItem(SYNC,"1")}catch(e){} if(sel==="data")hideWhenShown()}
             else{note(short+" answered "+(r&&r.status));coverFail()}
           },function(){coverFail()});
         }

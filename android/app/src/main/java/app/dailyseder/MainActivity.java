@@ -83,6 +83,7 @@ public class MainActivity extends ComponentActivity {
     private int tries;          // fresh loads tried since the page last showed
     private String lastError;   // last page error, shown if Seder won't open
     private long loadedAt;
+    private String userAgent;
 
     private final ActivityResultLauncher<String> notifyPerm =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
@@ -153,11 +154,13 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().setAcceptCookie(true);
         // Mark the app's own requests, so a sync problem can be told apart from Chrome.
         s.setUserAgentString(s.getUserAgentString() + " DailySederApp/" + versionName(this));
+        userAgent = s.getUserAgentString();
         // A new version starts clean: no saved web pages or answers from before, and the
         // server copy of the seder wins over this phone's copy (see SederApp.freshStart).
         int ver = versionCode();
         if (prefs.getInt("cleanVer", 0) != ver) {
             web.clearCache(true);
+            PageCopy.clear(this);
             prefs.edit().putInt("cleanVer", ver).putBoolean("freshStart", true).apply();
         }
 
@@ -372,6 +375,13 @@ public class MainActivity extends ComponentActivity {
             return true;
         }
 
+        /** Open from the app's saved copy of the page, so the screen doesn't wait for the website. */
+        @Override
+        public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+            android.webkit.WebResourceResponse r = PageCopy.open(getApplicationContext(), req.getUrl(), req.getMethod());
+            return r != null ? r : super.shouldInterceptRequest(view, req);
+        }
+
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             // Older phones without the early-script feature: add it as soon as the page starts.
@@ -383,6 +393,8 @@ public class MainActivity extends ComponentActivity {
             if (url == null || !url.startsWith("https://" + HOST)) return;
             long at = loadedAt = System.currentTimeMillis();
             ui.postDelayed(() -> checkShown(at), 8000);
+            // Then fetch a fresh copy of the page in the background, for the next time the app opens.
+            ui.postDelayed(() -> { if (at == loadedAt && !isFinishing()) PageCopy.refresh(MainActivity.this, userAgent); }, 4000);
         }
 
         @Override
@@ -416,6 +428,7 @@ public class MainActivity extends ComponentActivity {
                 return;
             }
             if (tries++ < 1) {
+                PageCopy.drop(this);
                 web.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
                 web.loadUrl(HOME);
             } else {
