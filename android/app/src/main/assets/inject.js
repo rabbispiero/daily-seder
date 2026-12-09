@@ -5,9 +5,9 @@
   if(!A||window.__sederApp)return;
   window.__sederApp=1;
 
-  /* 0. The app always opens the live page: skip the website's "open from this device's copy"
-     shortcut, which is meant for Chrome. */
-  try{sessionStorage.setItem("seder-fast-reload",String(Date.now()))}catch(e){}
+  /* 0. Open showing this phone's copy of your seder at once (the website's fast-open), while it
+     checks the server behind it. The hidden copy that saves a reminder's Done always waits for the server. */
+  try{if(A.headless&&A.headless())sessionStorage.setItem("seder-fast-reload",String(Date.now()))}catch(e){}
 
   /* 1. A sign-in handed over from Chrome: save it before the page reads it. */
   try{
@@ -62,6 +62,36 @@
       if(/Synced|Offline/.test(t)||Date.now()-t0>600)hideCover();else setTimeout(look,20);
     })();
   }
+  /* When this phone's copy is on screen and it has synced before, lift the cover at once.
+     Until the server has answered, a tap waits, so an older copy here never overwrites
+     ticks made on another phone or computer. */
+  var holding=false,toast=null;
+  function sayWait(){
+    try{
+      if(!toast){toast=document.createElement("div");
+        toast.setAttribute("style","position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483646;padding:10px 18px;border-radius:20px;background:#323640;color:#fff;font:14px 'Google Sans',Roboto,system-ui,sans-serif;pointer-events:none;transition:opacity .2s");
+        toast.textContent="Syncing, one moment\u2026";document.body.appendChild(toast)}
+      toast.style.opacity="1";clearTimeout(toast._t);toast._t=setTimeout(function(){if(toast)toast.style.opacity="0"},1200);
+    }catch(e){}
+  }
+  ["click","submit","change","input"].forEach(function(n){
+    window.addEventListener(n,function(ev){if(!holding)return;ev.preventDefault();ev.stopImmediatePropagation();if(n==="click")sayWait()},true);
+  });
+  function release(){holding=false;if(toast){var t=toast;toast=null;t.style.opacity="0";setTimeout(function(){try{t.remove()}catch(e){}},250)}}
+  function watchEarly(){
+    var t0=Date.now();
+    (function look(){
+      if(coverDone){return}
+      var s=document.getElementById("sync"),t=s?(s.textContent||""):"";
+      if(t==="Saved on this device"&&synced()){
+        holding=true;hideCover();
+        (function wait(){var u=(document.getElementById("sync")||{}).textContent||"";
+          if(/Synced|Offline/.test(u)||u==="Loading\u2026")release();else setTimeout(wait,40)})();
+        return;
+      }
+      if(Date.now()-t0<45000)setTimeout(look,20);
+    })();
+  }
   function hideCover(){coverDone=true;if(cover){var c=cover;cover=null;c.style.opacity="0";setTimeout(function(){try{c.remove()}catch(e){}},200)}}
   function diagText(){
     var d=(window.__sederDiag||[]).slice(),x=[];
@@ -89,6 +119,7 @@
       cover.innerHTML='<div style="font-size:15px;opacity:.6">Loading your seder\u2026</div>';
       (document.body||document.documentElement).appendChild(cover);
       setTimeout(function(){if(!coverDone){note("no answer in 45s");coverFail()}},45000);
+      watchEarly();
     }catch(e){cover=null}
   }
 
