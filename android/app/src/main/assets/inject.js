@@ -5,9 +5,9 @@
   if(!A||window.__sederApp)return;
   window.__sederApp=1;
 
-  /* 0. The app always opens the live page: skip the website's "open from this device's copy"
-     shortcut, which is meant for Chrome. */
-  try{sessionStorage.setItem("seder-fast-reload",String(Date.now()))}catch(e){}
+  /* 0. Open showing this phone's copy of your seder at once (the website's fast-open), while it
+     checks the server behind it. The hidden copy that saves a reminder's Done always waits for the server. */
+  try{if(A.headless&&A.headless())sessionStorage.setItem("seder-fast-reload",String(Date.now()))}catch(e){}
 
   /* 1. A sign-in handed over from Chrome: save it before the page reads it. */
   try{
@@ -54,6 +54,44 @@
   var signedIn=false;
   try{for(var q=0;q<localStorage.length;q++){if(/^sb-.*-auth-token$/.test(localStorage.key(q)||"")){signedIn=true;break}}}catch(e){}
   var cover=null,coverDone=false;
+  /* Lift the cover as soon as the page has put your seder on screen (it says "Synced"), not after a fixed pause. */
+  function hideWhenShown(){
+    var t0=Date.now();
+    (function look(){
+      var s=document.getElementById("sync"),t=s?s.textContent:"";
+      if(/Synced|Offline/.test(t)||Date.now()-t0>600)hideCover();else setTimeout(look,20);
+    })();
+  }
+  /* When this phone's copy is on screen and it has synced before, lift the cover at once.
+     Until the server has answered, a tap waits, so an older copy here never overwrites
+     ticks made on another phone or computer. */
+  var holding=false,toast=null;
+  function sayWait(){
+    try{
+      if(!toast){toast=document.createElement("div");
+        toast.setAttribute("style","position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483646;padding:10px 18px;border-radius:20px;background:#323640;color:#fff;font:14px 'Google Sans',Roboto,system-ui,sans-serif;pointer-events:none;transition:opacity .2s");
+        toast.textContent="Syncing, one moment\u2026";document.body.appendChild(toast)}
+      toast.style.opacity="1";clearTimeout(toast._t);toast._t=setTimeout(function(){if(toast)toast.style.opacity="0"},1200);
+    }catch(e){}
+  }
+  ["click","submit","change","input"].forEach(function(n){
+    window.addEventListener(n,function(ev){if(!holding)return;ev.preventDefault();ev.stopImmediatePropagation();if(n==="click")sayWait()},true);
+  });
+  function release(){holding=false;if(toast){var t=toast;toast=null;t.style.opacity="0";setTimeout(function(){try{t.remove()}catch(e){}},250)}}
+  function watchEarly(){
+    var t0=Date.now();
+    (function look(){
+      if(coverDone){return}
+      var s=document.getElementById("sync"),t=s?(s.textContent||""):"";
+      if(t==="Saved on this device"&&synced()){
+        holding=true;hideCover();
+        (function wait(){var u=(document.getElementById("sync")||{}).textContent||"";
+          if(/Synced|Offline/.test(u)||u==="Loading\u2026")release();else setTimeout(wait,40)})();
+        return;
+      }
+      if(Date.now()-t0<45000)setTimeout(look,20);
+    })();
+  }
   function hideCover(){coverDone=true;if(cover){var c=cover;cover=null;c.style.opacity="0";setTimeout(function(){try{c.remove()}catch(e){}},200)}}
   function diagText(){
     var d=(window.__sederDiag||[]).slice(),x=[];
@@ -81,6 +119,7 @@
       cover.innerHTML='<div style="font-size:15px;opacity:.6">Loading your seder\u2026</div>';
       (document.body||document.documentElement).appendChild(cover);
       setTimeout(function(){if(!coverDone){note("no answer in 45s");coverFail()}},45000);
+      watchEarly();
     }catch(e){cover=null}
   }
 
@@ -165,6 +204,7 @@
     });
   }
   function withTimeout(p,ms){return new Promise(function(res,rej){var t=setTimeout(function(){rej(new Error("timed out"))},ms);p.then(function(v){clearTimeout(t);res(v)},function(e){clearTimeout(t);rej(e)})})}
+  var lastRow=null;
   var mode=0; /* 0: page via website, 1: phone via website, 2: phone direct */
   try{mode=+(localStorage.getItem("seder-net-mode")||0)||0}catch(e){}
   function saveMode(m){if(m!==mode){mode=m;try{localStorage.setItem("seder-net-mode",String(m))}catch(e){}}}
@@ -207,11 +247,27 @@
           note("held back "+short+" (not loaded yet)");
           return Promise.resolve(new Response('{"message":"not loaded yet"}',{status:503,headers:{"content-type":"application/json"}}));
         }
-        var p=sbFetch(rest,init,calls<=3?short:"");
+        var sel="",who="";
+        if(isState){try{var qs=new URL(u).searchParams;sel=qs.get("select")||"";who=qs.get("user_id")||""}catch(e){}}
+        if(isState&&method!=="GET"&&method!=="HEAD")lastRow=null;
+        /* On open, the privacy lock reads your seder row and the page then reads the same row again
+           right after. Answer the second read from the first, so the screen waits for one read, not two. */
+        var p=null;
+        if(isState&&method==="GET"&&sel==="data"&&lastRow&&lastRow.who===who&&Date.now()-lastRow.at<15000){
+          var lr=lastRow;lastRow=null;
+          p=lr.body.then(function(b){if(b==null)return sbFetch(rest,init,calls<=3?short:"");
+            return new Response(b.text,{status:200,headers:b.headers})});
+        }
+        if(!p)p=sbFetch(rest,init,calls<=3?short:"");
+        if(isState&&method==="GET"&&sel==="data,keys"){
+          lastRow={who:who,at:Date.now(),body:p.then(function(r){
+            if(!r||!r.ok)return null;var h={};try{r.headers.forEach(function(v,k){if(!/^(content-encoding|content-length|transfer-encoding)$/.test(k))h[k]=v})}catch(e){}
+            return r.clone().text().then(function(t){return {text:t,headers:h}});
+          },function(){return null})};
+        }
         if(isState&&method==="GET"){
-          var sel="";try{sel=new URL(u).searchParams.get("select")||""}catch(e){}
           p.then(function(r){
-            if(r&&r.ok){try{localStorage.setItem(SYNC,"1")}catch(e){} if(sel==="data")setTimeout(hideCover,600)}
+            if(r&&r.ok){try{localStorage.setItem(SYNC,"1")}catch(e){} if(sel==="data")hideWhenShown()}
             else{note(short+" answered "+(r&&r.status));coverFail()}
           },function(){coverFail()});
         }
@@ -221,12 +277,76 @@
     return F.apply(window,arguments);
   };
 
-  /* When the page plans the reminders, hand the list to the phone. */
+  /* When the page plans the reminders, hand the list to the phone. A reminder for one item
+     carries that item's id, so the phone can show a Done button on it. */
+  function withItems(v){
+    var its=[];try{its=(window.__seder&&window.__seder.state&&window.__seder.state.items)||[]}catch(e){}
+    return v.map(function(x){
+      if(!x||typeof x!=="object")return x;
+      var m=its.filter(function(i){return i&&i.name===x.title});
+      if(m.length!==1||x.title==="Still open today")return x;
+      var y={};for(var k in x)y[k]=x[k];y.item=m[0].id;return y;
+    });
+  }
   try{
     var put=IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put=function(v,k){
-      try{if(k==="sched"&&this.name==="kv"&&this.transaction&&this.transaction.db&&this.transaction.db.name==="seder-sw")A.schedule(JSON.stringify(Array.isArray(v)?v:[]))}catch(e){}
+      try{if(k==="sched"&&this.name==="kv"&&this.transaction&&this.transaction.db&&this.transaction.db.name==="seder-sw")A.schedule(JSON.stringify(withItems(Array.isArray(v)?v:[])))}catch(e){}
       return put.apply(this,arguments);
     };
   }catch(e){}
+
+  /* Done on a reminder: tick the item off the same way the check button does, once your seder
+     has loaded. In the open app it's ticked right away; the hidden copy (app closed) only counts
+     it once it's saved to the server, and otherwise leaves it for the next time the app opens. */
+  var HL=false;try{HL=!!(A.headless&&A.headless())}catch(e){}
+  var applying=false;
+  function syncText(){var e=document.getElementById("sync");return e?(e.textContent||""):""}
+  function loaded(){
+    var S=window.__seder,st=S&&S.state;
+    if(!st||!Array.isArray(st.items)||!st.items.length)return false;
+    var t=syncText();
+    return HL?t==="Synced":(t!==""&&t!=="Loading\u2026"&&t!=="Saved on this device");
+  }
+  function finished(){if(HL){try{A.doneFinished()}catch(e){}}}
+  window.__sederApplyDone=function(){
+    if(applying)return;
+    var q=[];try{q=JSON.parse(A.takeDone()||"[]")}catch(e){}
+    if(!q.length){finished();return}
+    applying=true;
+    var tries=0;
+    (function wait(){
+      if(!loaded()){if(++tries<90){setTimeout(wait,500)}else{applying=false;finished()}return}
+      var S=window.__seder,st=S.state,keys=[],changed=false;
+      q.forEach(function(x){
+        var it=null;for(var i=0;i<st.items.length;i++)if(st.items[i].id===x.id){it=st.items[i];break}
+        keys.push(x.id+"|"+x.day);
+        if(!it)return;
+        var l={},old=(st.log||{})[x.day]||{};for(var k in old)l[k]=old[k];
+        var e=l[it.id],e0=e&&e!==true?e:{};
+        var full=it.type==="goal"?(e0.min||0)>=(it.goal||1):!!e;
+        if(full)return;
+        var at=e0.at||x.at||null;
+        delete l[it.id+":ch"];
+        if(it.type==="goal"){var g={};for(var k2 in e0)g[k2]=e0[k2];g.min=it.goal;g.at=at;l[it.id]=g}
+        else l[it.id]={at:at};
+        var log={};for(var d in (st.log||{}))log[d]=st.log[d];log[x.day]=l;st.log=log;
+        changed=true;
+      });
+      function report(){try{A.doneSaved(JSON.stringify(keys))}catch(e){}applying=false;finished()}
+      if(!changed){report();return}
+      var el=HL&&document.getElementById("sync");if(el)el.textContent="Saving\u2026";
+      try{S.persist();S.render()}catch(e){}
+      if(!HL){report();return}
+      var n=0;
+      (function saved(){
+        var t=syncText();
+        if(t==="Synced"){report();return}
+        if(t.indexOf("Couldn")===0||++n>40){applying=false;finished();return}
+        setTimeout(saved,500);
+      })();
+    })();
+  };
+  function autoApply(){try{if(A.takeDone&&A.takeDone()!=="[]")window.__sederApplyDone();else finished()}catch(e){finished()}}
+  if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",autoApply);else setTimeout(autoApply,0);
 })();

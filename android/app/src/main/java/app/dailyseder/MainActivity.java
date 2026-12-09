@@ -67,6 +67,9 @@ public class MainActivity extends ComponentActivity {
     static final String HOME = "https://" + HOST + "/";
     static final long SIGNIN_WINDOW = 30 * 60_000L;
 
+    /** The open app screen, if any: a reminder's Done ticks the item there. */
+    static volatile MainActivity live;
+
     private WebView web;
     private SharedPreferences prefs;
     private String injectJs = "";
@@ -80,6 +83,7 @@ public class MainActivity extends ComponentActivity {
     private int tries;          // fresh loads tried since the page last showed
     private String lastError;   // last page error, shown if Seder won't open
     private long loadedAt;
+    private String userAgent;
 
     private final ActivityResultLauncher<String> notifyPerm =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
@@ -112,6 +116,7 @@ public class MainActivity extends ComponentActivity {
         super.onCreate(saved);
         prefs = getSharedPreferences("seder", MODE_PRIVATE);
         Reminders.channel(this);
+        live = this;
 
         boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         int bg = ContextCompat.getColor(this, night ? R.color.bg_dark : R.color.bg);
@@ -148,17 +153,19 @@ public class MainActivity extends ComponentActivity {
         s.setTextZoom(Math.round(getResources().getConfiguration().fontScale * 100));
         CookieManager.getInstance().setAcceptCookie(true);
         // Mark the app's own requests, so a sync problem can be told apart from Chrome.
-        s.setUserAgentString(s.getUserAgentString() + " DailySederApp/" + versionName());
+        s.setUserAgentString(s.getUserAgentString() + " DailySederApp/" + versionName(this));
+        userAgent = s.getUserAgentString();
         // A new version starts clean: no saved web pages or answers from before, and the
         // server copy of the seder wins over this phone's copy (see SederApp.freshStart).
         int ver = versionCode();
         if (prefs.getInt("cleanVer", 0) != ver) {
             web.clearCache(true);
+            PageCopy.clear(this);
             prefs.edit().putInt("cleanVer", ver).putBoolean("freshStart", true).apply();
         }
 
-        injectJs = readAsset("inject.js");
-        web.addJavascriptInterface(new Bridge(this), "SederApp");
+        injectJs = readAsset(this, "inject.js");
+        web.addJavascriptInterface(new Bridge(this, this, web, null), "SederApp");
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(web, injectJs, Collections.singleton("https://" + HOST));
             docStartScript = true;
@@ -198,6 +205,18 @@ public class MainActivity extends ComponentActivity {
         web.onResume();
         // Set the next reminder again each time the app is opened, in case the phone dropped it.
         Reminders.arm(this);
+        applyDone();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (live == this) live = null;
+        super.onDestroy();
+    }
+
+    /** Tick off anything Done was tapped for on a reminder (the page waits until your seder has loaded). */
+    void applyDone() {
+        if (web != null && Reminders.hasDone(this)) web.evaluateJavascript("window.__sederApplyDone&&window.__sederApplyDone()", null);
     }
 
     @Override
@@ -328,8 +347,8 @@ public class MainActivity extends ComponentActivity {
         web.evaluateJavascript("window.__sederPerm&&window.__sederPerm('" + notifyState() + "')", null);
     }
 
-    private String readAsset(String name) {
-        try (InputStream in = getAssets().open(name)) {
+    static String readAsset(Context c, String name) {
+        try (InputStream in = c.getAssets().open(name)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] b = new byte[8192];
             int n;
@@ -356,6 +375,13 @@ public class MainActivity extends ComponentActivity {
             return true;
         }
 
+        /** Open from the app's saved copy of the page, so the screen doesn't wait for the website. */
+        @Override
+        public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+            android.webkit.WebResourceResponse r = PageCopy.open(getApplicationContext(), req.getUrl(), req.getMethod());
+            return r != null ? r : super.shouldInterceptRequest(view, req);
+        }
+
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             // Older phones without the early-script feature: add it as soon as the page starts.
@@ -367,6 +393,8 @@ public class MainActivity extends ComponentActivity {
             if (url == null || !url.startsWith("https://" + HOST)) return;
             long at = loadedAt = System.currentTimeMillis();
             ui.postDelayed(() -> checkShown(at), 8000);
+            // Then fetch a fresh copy of the page in the background, for the next time the app opens.
+            ui.postDelayed(() -> { if (at == loadedAt && !isFinishing()) PageCopy.refresh(MainActivity.this, userAgent); }, 4000);
         }
 
         @Override
@@ -400,6 +428,7 @@ public class MainActivity extends ComponentActivity {
                 return;
             }
             if (tries++ < 1) {
+                PageCopy.drop(this);
                 web.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
                 web.loadUrl(HOME);
             } else {
@@ -409,8 +438,8 @@ public class MainActivity extends ComponentActivity {
         });
     }
 
-    private String versionName() {
-        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+    static String versionName(Context c) {
+        try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; }
         catch (Exception e) { return "?"; }
     }
 
@@ -463,11 +492,28 @@ public class MainActivity extends ComponentActivity {
 
     /** What the Daily Seder page can ask of the phone. */
     static class Bridge {
-        private final MainActivity a;
+        private final MainActivity a;      // null in the hidden copy that saves a reminder's Done
         private final Context app;
-        Bridge(MainActivity a) { this.a = a; this.app = a.getApplicationContext(); }
+        private final WebView web;
+        private final Runnable onSaved;
+        Bridge(Context c, MainActivity a, WebView web, Runnable onSaved) {
+            this.a = a; this.app = c.getApplicationContext(); this.web = web; this.onSaved = onSaved;
+        }
+
+        /** True in the hidden copy: no sign-in, no questions, nothing shown. */
+        @JavascriptInterface public boolean headless() { return a == null; }
+
+        /** Items Done was tapped for on a reminder, waiting to be ticked: [{id, day, at}]. */
+        @JavascriptInterface public String takeDone() { return Reminders.doneQueue(app).toString(); }
+
+        /** These ticks ("id|day") are in the seder now. */
+        @JavascriptInterface public void doneSaved(String keys) { Reminders.doneSaved(app, keys); }
+
+        /** The hidden copy is finished (saved, or nothing it could do). */
+        @JavascriptInterface public void doneFinished() { if (onSaved != null) onSaved.run(); }
 
         @JavascriptInterface public String takePending() {
+            if (a == null) return "";
             SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
             String v = p.getString("pending", null);
             if (v != null) p.edit().remove("pending").apply();
@@ -476,6 +522,7 @@ public class MainActivity extends ComponentActivity {
 
         /** Signed in but missing the unlock key: get it from Chrome (at most once every 2 minutes). */
         @JavascriptInterface public void needKey() {
+            if (a == null) return;
             SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
             long now = System.currentTimeMillis();
             if (now - p.getLong("keyAskAt", 0) < 2 * 60_000L) return;
@@ -485,21 +532,25 @@ public class MainActivity extends ComponentActivity {
 
         /** True once after the app is updated: the page then drops this phone's copy and uses the server's. */
         @JavascriptInterface public boolean freshStart() {
+            if (a == null) return false;
             SharedPreferences p = app.getSharedPreferences("seder", MODE_PRIVATE);
             boolean v = p.getBoolean("freshStart", false);
             if (v) p.edit().putBoolean("freshStart", false).apply();
             return v;
         }
 
-        @JavascriptInterface public String version() { return a.versionName() + " (" + a.versionCode() + ")"; }
+        @JavascriptInterface public String version() { return versionName(app); }
 
-        @JavascriptInterface public String notifyPermission() { return a.notifyState(); }
+        @JavascriptInterface public String notifyPermission() {
+            if (a != null) return a.notifyState();
+            return Reminders.allowed(app) ? "granted" : "default";
+        }
 
-        @JavascriptInterface public void requestNotify() { a.runOnUiThread(a::askNotify); }
+        @JavascriptInterface public void requestNotify() { if (a != null) a.runOnUiThread(a::askNotify); }
 
         @JavascriptInterface public void schedule(String json) {
             Reminders.save(app, json);
-            a.runOnUiThread(() -> a.maybeAskNotify(json));
+            if (a != null) a.runOnUiThread(() -> a.maybeAskNotify(json));
         }
 
         @JavascriptInterface public void notify(String title, String body) { Reminders.show(app, title, body, (title + body).hashCode()); }
@@ -552,7 +603,7 @@ public class MainActivity extends ComponentActivity {
                     if (c != null) c.disconnect();
                 }
                 final String js = "window.__sederHttpDone&&window.__sederHttpDone(" + JSONObject.quote(id) + "," + JSONObject.quote(out.toString()) + ")";
-                a.runOnUiThread(() -> a.web.evaluateJavascript(js, null));
+                web.post(() -> { try { web.evaluateJavascript(js, null); } catch (Throwable ignored) { } });
             }).start();
         }
     }
