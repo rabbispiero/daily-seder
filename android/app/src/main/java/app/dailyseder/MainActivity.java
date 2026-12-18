@@ -288,8 +288,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private boolean hasLocation() {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     String notifyState() {
@@ -315,7 +314,8 @@ public class MainActivity extends ComponentActivity {
     /** Reminders are set but the phone won't show them: say so and offer to turn them on.
      *  Asks on the first open, then at most once a week after "Not now". */
     void maybeAskNotify(String json) {
-        if (askingNotify || isFinishing() || Reminders.allowed(this)) return;
+        if (askingNotify || isFinishing()) return;
+        if (Reminders.allowed(this)) { maybeAskExact(json); return; }
         try { if (new org.json.JSONArray(json).length() == 0) return; } catch (Exception e) { return; }
         long now = System.currentTimeMillis();
         if (now - prefs.getLong("notifyAskAt", 0) < 7L * 24 * 60 * 60_000L) return;
@@ -325,6 +325,26 @@ public class MainActivity extends ComponentActivity {
                 .setTitle("Turn on reminder notifications?")
                 .setMessage("Your reminders are set, but Daily Seder isn't allowed to show notifications on this phone, so they won't appear.")
                 .setPositiveButton("Turn on", (d, w) -> askNotify())
+                .setNegativeButton("Not now", null)
+                .setOnDismissListener(d -> askingNotify = false)
+                .show();
+    }
+
+    /** Reminders come on the minute only with "Alarms & reminders" allowed. Asks once; without it they come a few minutes late. */
+    void maybeAskExact(String json) {
+        if (Build.VERSION.SDK_INT < 31 || prefs.getBoolean("exactAsked", false)) return;
+        android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+        if (am == null || am.canScheduleExactAlarms()) return;
+        try { if (new org.json.JSONArray(json).length() == 0) return; } catch (Exception e) { return; }
+        prefs.edit().putBoolean("exactAsked", true).apply();
+        askingNotify = true;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Get reminders right on time?")
+                .setMessage("Allow Daily Seder under Alarms & reminders. Without it, reminders can come a few minutes late.")
+                .setPositiveButton("Allow", (d, w) -> {
+                    Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName()));
+                    try { startActivity(i); } catch (Exception ignored) { }
+                })
                 .setNegativeButton("Not now", null)
                 .setOnDismissListener(d -> askingNotify = false)
                 .show();
@@ -477,7 +497,7 @@ public class MainActivity extends ComponentActivity {
             if (hasLocation()) { callback.invoke(origin, true, false); return; }
             geoCallback = callback;
             geoOrigin = origin;
-            locationPerm.launch(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+            locationPerm.launch(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION});
         }
 
         @Override

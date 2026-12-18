@@ -28,7 +28,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.10.2"
+          gradle-version: "8.13"
 
       # The signing key is made once and kept in GitHub's cache, so every new
       # version installs over the old one, and the website knows the app is its own.
@@ -63,19 +63,42 @@ jobs:
           keytool -list -v -keystore ~/.seder-key/seder.jks -storepass "$(cat ~/.seder-key/pass)" | grep "SHA256:" | awk '{print $2}' > fingerprint.txt
           echo "Key fingerprint: $(cat fingerprint.txt)"
 
+      # The .apk installs straight on a phone; the .aab is the upload file for Google Play.
       - name: Build
         if: github.event_name != 'schedule'
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon assembleRelease bundleRelease
 
-      - name: Name the file
+      - name: Name the files
         if: github.event_name != 'schedule'
-        run: cp app/build/outputs/apk/release/*.apk DailySeder.apk
+        run: |
+          cp app/build/outputs/apk/release/*.apk DailySeder.apk
+          cp app/build/outputs/bundle/release/*.aab DailySeder.aab
 
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'schedule'
         with:
           name: DailySeder
-          path: android/DailySeder.apk
+          path: |
+            android/DailySeder.apk
+            android/DailySeder.aab
+
+      # Google Play keeps signing with this same key (so the Play version installs over this one).
+      # Play Console gives an encryption file; once it is saved as play/encryption_public_key.pem,
+      # this makes the locked key file to upload there. Only Google can open it.
+      - name: Make the key file for Google Play
+        if: github.event_name != 'schedule' && hashFiles('play/encryption_public_key.pem') != ''
+        run: |
+          curl -sSfL -o /tmp/pepk.jar https://www.gstatic.com/play-apps-publisher-rapid/signing-tool/prod/pepk.jar
+          java -jar /tmp/pepk.jar --keystore="$SEDER_KEYSTORE" --alias=seder \
+            --keystore-pass="file:$HOME/.seder-key/pass" --key-pass="file:$HOME/.seder-key/pass" \
+            --output=PlayKey.zip --include-cert --rsa-aes-encryption \
+            --encryption-key-path="$GITHUB_WORKSPACE/play/encryption_public_key.pem"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'schedule' && hashFiles('play/encryption_public_key.pem') != ''
+        with:
+          name: PlayKey
+          path: android/PlayKey.zip
 
       - name: Put it on the Latest release
         if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
@@ -83,7 +106,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "Daily Seder (latest build)" --notes "Install DailySeder.apk on your phone."
-          gh release upload latest DailySeder.apk fingerprint.txt --clobber
+          gh release upload latest DailySeder.apk DailySeder.aab fingerprint.txt --clobber
 
       # A test copy goes on its own "test" page and never touches the install link.
       - name: Put a test copy on the Test release
@@ -92,4 +115,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view test >/dev/null 2>&1 || gh release create test --prerelease --target "$GITHUB_SHA" --title "Daily Seder (test copy)" --notes "Test copy. Not the regular version."
-          gh release upload test DailySeder.apk --clobber
+          gh release upload test DailySeder.apk DailySeder.aab --clobber
